@@ -1,0 +1,27 @@
+# Builds every push to main. When mod_version in gradle.properties is new, it also publishes a
+# release, which is what the mod's own updater looks for.
+name: Release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+      - run: sh gradlew build
+      - name: Publish the release if this version has none
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^mod_version=//p' gradle.properties | tr -d '\r')
+          minecraft=$(sed -n 's/^minecraft_version=//p' gradle.properties | tr -d '\r')
+          if gh release view "v$version" >/dev/null 2>&1; then echo "v$version is already out"; exit 0; fi
+          gh release create "v$version" "build/libs/mp6-$version+$minecraft.jar" --target "$GITHUB_SHA" --title "MP6 $version" --generate-notes

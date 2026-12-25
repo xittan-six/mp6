@@ -1,0 +1,17 @@
+{
+  "key.category.mediaplayer.main": "MP6",
+  "key.mediaplayer.menu": "Open settings",
+  "key.mediaplayer.media.background": "Next card background",
+  "key.mediaplayer.media.playPause": "Play / pause",
+  "key.mediaplayer.media.next": "Next track",
+  "key.mediaplayer.media.previous": "Previous track",
+  "key.mediaplayer.media.shuffle": "Shuffle",
+  "key.mediaplayer.media.repeat": "Repeat",
+  "key.mediaplayer.media.volumeUp": "Music volume up",
+  "key.mediaplayer.media.volumeDown": "Music volume down",
+  "key.mediaplayer.media.switchApp": "Switch music app",
+  "key.mediaplayer.media.karaoke": "Karaoke mode",
+  "key.mediaplayer.media.lyricsEarlier": "Lyrics earlier",
+  "key.mediaplayer.media.lyricsLater": "Lyrics later",
+  "key.mediaplayer.media.history": "Song history"
+}

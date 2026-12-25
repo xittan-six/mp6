@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "mediaplayer",
+  "version": "${version}",
+  "name": "MP6",
+  "description": "Shows what is playing on your computer on your HUD, with album art, synced lyrics and a music visualiser. Windows only.",
+  "authors": ["Goopendium contributors"],
+  "license": "Unlicense",
+  "environment": "client",
+  "accessWidener": "mediaplayer.accesswidener",
+  "mixins": ["mediaplayer.mixins.json"],
+  "entrypoints": { "client": ["co.goop.mediaplayer.MediaPlayerMod"] },
+  "custom": { "mp6:repo": "${repo}" },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
