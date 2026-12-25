@@ -9,6 +9,7 @@ import net.fabricmc.loader.api.ModContainer;
 import net.fabricmc.loader.api.Version;
 import net.fabricmc.loader.api.VersionParsingException;
 import net.fabricmc.loader.api.metadata.CustomValue;
+import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.network.chat.Component;
@@ -29,6 +30,8 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -37,7 +40,8 @@ import java.util.zip.ZipFile;
  *
  * Windows will not let a jar be replaced while the game has it open, so the new one is put beside
  * the old: Fabric runs the newer of two versions of a mod, and that one clears the old away when it
- * starts. Nothing changes in the middle of a game.
+ * starts. Nothing changes in the middle of a game: when a new version turns up while playing, it is
+ * fetched and the player is told to restart.
  */
 public final class Updater {
     private Updater() { }
@@ -45,11 +49,16 @@ public final class Updater {
     private static final String ID = "mediaplayer";
     private static final int MOST = 20 << 20;
 
+    /** How often to look while the game runs. GitHub allows sixty looks an hour from one address. */
+    private static final long EVERY = 10 * 60_000;
+
     private static boolean on = true;
+    private static long nextCheck;
     private static volatile boolean busy;
     /** The version waiting for a restart, once there is one. */
     private static volatile String ready = "";
     private static volatile boolean tell;
+    private static volatile String trouble = "";
 
     /** A newer version: its number, its file's name, where that is, and the SHA-256 GitHub gives for it. */
     record Release(String version, String file, String url, String sha256) { }
@@ -57,7 +66,7 @@ public final class Updater {
     public static List<Setting> settings() {
         return List.of(
                 new Setting.Section("Updates"),
-                new Setting.Toggle("Update automatically", "Looks on GitHub for a new version when the game starts, and has it ready for the next start.",
+                new Setting.Toggle("Update automatically", "Looks on GitHub for a new version when the game starts and every ten minutes while you play, and tells you when to restart for it.",
                         () -> on, v -> on = v),
                 new Setting.Action("Check for updates", "Look for a new version now.", "Check", () -> check(true)));
     }
@@ -67,15 +76,22 @@ public final class Updater {
         ModContainer mod = FabricLoader.getInstance().getModContainer(ID).orElseThrow();
         Path jar = jar(mod);
         if (jar != null) clearOlder(jar, mod.getMetadata().getVersion());
-        if (on) check(false);
     }
 
-    /** Says so once, when there is someone to see it. */
+    /** Looks now and then, and says so once for each new version, when there is someone to see it. */
     static void tick(Minecraft mc) {
+        long t = System.currentTimeMillis();
+        if (on && t >= nextCheck) {
+            nextCheck = t + EVERY;
+            check(false);
+        }
         if (!tell || mc.player == null) return;
         tell = false;
         SystemToast.add(mc.gui.toastManager(), SystemToast.SystemToastId.PERIODIC_NOTIFICATION,
                 Component.literal("MP6 " + ready + " is ready"), Component.literal("Restart the game to use it"));
+        // The pop-up is gone in seconds and easy to miss in a fight; this stays in the chat. Only this player sees it.
+        mc.gui.hud.getChat().addClientSystemMessage(Component.literal("[MP6] ").withStyle(ChatFormatting.AQUA)
+                .append(Component.literal("Version " + ready + " is ready. Restart the game to use it.").withStyle(ChatFormatting.WHITE)));
     }
 
     private static void check(boolean asked) {
@@ -83,18 +99,30 @@ public final class Updater {
         Path jar = jar(mod);
         String repo = repo(mod);
         if (repo.isEmpty() || jar == null) { if (asked) Config.notice("Updates are not set up"); return; }
-        if (!ready.isEmpty()) { if (asked) Config.notice("Restart for MP6 " + ready); return; }
         if (busy) return;
         busy = true;
         if (asked) Config.notice("Checking\u2026");
         Thread t = new Thread(() -> {
             try {
-                Release r = update("https://api.github.com/repos/" + repo + "/releases/latest", "https://github.com/" + repo + "/releases/download/",
-                        mod.getMetadata().getVersion(), minecraft(), jar.getParent());
-                if (r != null) { ready = r.version; tell = true; }
-                if (asked) Config.notice(r == null ? "MP6 is up to date" : "Restart for MP6 " + r.version);
+                // One put there by hand counts as well, and one already fetched is not fetched again.
+                Version have = mod.getMetadata().getVersion(), newest = newest(jar.getParent(), have, minecraft());
+                Release r = null;
+                try {
+                    r = update("https://api.github.com/repos/" + repo + "/releases/latest", "https://github.com/" + repo + "/releases/download/",
+                            newest, minecraft(), jar.getParent());
+                } finally {
+                    String found = r != null ? r.version : newest.compareTo(have) > 0 ? plain(newest) : "";
+                    if (!found.isEmpty() && !found.equals(ready)) {
+                        ready = found;
+                        tell = true;
+                        System.out.println("[MP6] " + found + " is ready for the next start");
+                    }
+                }
+                trouble = "";
+                if (asked) Config.notice(ready.isEmpty() ? "MP6 is up to date" : "Restart for MP6 " + ready);
             } catch (Exception e) {
-                System.err.println("[MP6] could not update: " + e);
+                // Said once, not every ten minutes while offline.
+                if (!trouble.equals(e.toString())) System.err.println("[MP6] could not update: " + (trouble = e.toString()));
                 if (asked) Config.notice("Could not check");
             } finally {
                 busy = false;
@@ -194,6 +222,24 @@ public final class Updater {
         } catch (IOException | RuntimeException | VersionParsingException bad) {
             return null;
         }
+    }
+
+    /** Without the Minecraft version some builds carry after a plus. */
+    private static String plain(Version v) { return v.getFriendlyString().split("\\+")[0]; }
+
+    /** The newest MP6 in the mods folder, which is what the next start will run; at least the one running. */
+    static Version newest(Path mods, Version running, String minecraft) {
+        Version best = running;
+        try (DirectoryStream<Path> all = Files.newDirectoryStream(mods, "*.jar")) {
+            for (Path p : all) {
+                if (!p.getFileName().toString().toLowerCase(Locale.ROOT).matches("mp6.*\\+" + Pattern.quote(minecraft) + "\\b.*")) continue;
+                Version v = version(p);
+                if (v != null && v.compareTo(best) > 0) best = v;
+            }
+        } catch (IOException e) {
+            // Then the one running is all there is to go by.
+        }
+        return best;
     }
 
     /** Clears away versions this one has replaced. One that is still in use is left for next time. */
