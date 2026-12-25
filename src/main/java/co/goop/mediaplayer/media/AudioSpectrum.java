@@ -36,6 +36,9 @@ final class AudioSpectrum {
     /** When the helper last said anything: it always does, even with nothing playing, so silence means it is stuck. */
     private static volatile long heardAt;
     private static volatile String trouble = "";
+    private static final Path LISTEN = DIR.resolve("listen-" + ProcessHandle.current().pid() + ".txt");
+    /** The app the helper was last told to listen to; null when it has not been told yet. */
+    private static String listening;
 
     /** The latest band levels, 0 to 1, bass first; all zero when nothing has been heard lately. */
     static float[] bands() {
@@ -44,6 +47,20 @@ final class AudioSpectrum {
 
     /** How loud the loudest band really is, in decibels: the bands are levelled to the song, this is not. */
     static float loudness() { return System.currentTimeMillis() - at > 1000 ? QUIET : loudness; }
+
+    /**
+     * Which app to listen to, by the name Windows' media controls give it; nothing for everything the
+     * computer plays. The helper looks at the file a few times a second.
+     */
+    static synchronized void listenTo(String app) {
+        if (process == null || app.equals(listening)) return;
+        try {
+            Files.writeString(LISTEN, app, StandardCharsets.UTF_8);
+            listening = app;
+        } catch (Exception ignored) {
+            // Tried again next tick; until then it goes on listening to what it was.
+        }
+    }
 
     static synchronized void keep(boolean wanted) {
         if (!MediaSource.WINDOWS) return;
@@ -65,6 +82,7 @@ final class AudioSpectrum {
         if (process != null) process.destroy();
         process = null;
         nextStart = 0;
+        try { Files.deleteIfExists(LISTEN); } catch (Exception ignored) { }
     }
 
     private static void start() {
@@ -74,6 +92,9 @@ final class AudioSpectrum {
             Files.writeString(script, SCRIPT, StandardCharsets.UTF_8);
             ProcessBuilder pb = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive",
                     "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", script.toString());
+            Files.deleteIfExists(LISTEN);
+            listening = null;
+            pb.environment().put("GOOP_LISTEN", LISTEN.toString());
             pb.environment().put("GOOP_PARENT", String.valueOf(ProcessHandle.current().pid()));
             pb.redirectError(ProcessBuilder.Redirect.DISCARD);
             Process p = pb.start();
@@ -92,6 +113,7 @@ final class AudioSpectrum {
             while ((line = in.readLine()) != null) {
                 if (process != p) return;
                 heardAt = System.currentTimeMillis();
+                if (line.startsWith("I ")) System.out.println("[MP6] visualiser: " + line.substring(2));
                 if (line.startsWith("E ") && !line.equals(trouble)) System.err.println("[MP6] visualiser: " + (trouble = line).substring(2));
                 if (!line.startsWith("B ")) continue;
                 String[] parts = line.substring(2).trim().split(" ");
@@ -115,17 +137,39 @@ final class AudioSpectrum {
 
     /**
      * The helper: C#, compiled by PowerShell on start, talking to Windows' audio engine
-     * (WASAPI) directly. Shared-mode loopback on the default output, left and right kept apart; the
-     * analysis itself is GoopAnalyser, explained there.
+     * (WASAPI) directly. It records what the music app alone is playing, so that game sounds, which are
+     * often far louder, do not push the music's bars down to nothing; or, when there is no app to
+     * follow or Windows is too old for that, everything the default output plays. Left and right are
+     * kept apart; the analysis itself is GoopAnalyser, explained there.
      */
     private static final String SCRIPT = """
             $ErrorActionPreference = 'Stop'
             Add-Type -Language CSharp -TypeDefinition @'
             using System;
+            using System.Collections.Generic;
             using System.Diagnostics;
+            using System.IO;
             using System.Runtime.InteropServices;
             using System.Text;
+            using System.Text.RegularExpressions;
             using System.Threading;
+
+            [Guid("72A22D78-CDE4-431D-B8CC-843A71199B6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown), ComImport]
+            public interface IActivateAudioInterfaceAsyncOperation {
+              [PreserveSig] int GetActivateResult(out int result, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+            }
+            [Guid("41D949AB-9862-444A-80F6-C261334DA5EB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown), ComImport]
+            public interface IActivateAudioInterfaceCompletionHandler {
+              void ActivateCompleted(IActivateAudioInterfaceAsyncOperation operation);
+            }
+            /** Marks the handler as callable from any thread, which Windows insists on. */
+            [Guid("94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown), ComImport]
+            public interface IAgileObject { }
+            [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+            public class GoopActivated : IActivateAudioInterfaceCompletionHandler, IAgileObject {
+              public readonly ManualResetEvent Done = new ManualResetEvent(false);
+              public void ActivateCompleted(IActivateAudioInterfaceAsyncOperation operation) { Done.Set(); }
+            }
 
             public static class GoopAudio {
               [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator { }
@@ -177,17 +221,128 @@ final class AudioSpectrum {
                 try { return !Process.GetProcessById(pid).HasExited; } catch { return false; }
               }
 
-              public static void Run(int parent) {
+              // -- the music app -----------------------------------------------------------
+
+              [DllImport("Mmdevapi.dll")] static extern int ActivateAudioInterfaceAsync([MarshalAs(UnmanagedType.LPWStr)] string path, ref Guid iid,
+                IntPtr parameters, IActivateAudioInterfaceCompletionHandler handler, out IActivateAudioInterfaceAsyncOperation operation);
+              [DllImport("kernel32.dll")] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snapshot, ref Entry entry);
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snapshot, ref Entry entry);
+              [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              public struct Entry {
+                public uint size, usage, pid; public IntPtr heap; public uint module, threads, parent; public int priority; public uint flags;
+                [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string file;
+              }
+
+              /** The file the game writes the app's name to, what it says, and the app's main process. */
+              static string listenFile = "", app = "";
+              static int target;
+              /** The process that has been heard, so its silence is really silence; and until when to leave the app alone. */
+              static int proven;
+              static readonly Stopwatch up = Stopwatch.StartNew();
+              static long skipUntil;
+
+              /** Whether a program is the app Windows' media controls call by this id. */
+              public static bool Same(string id, string program) {
+                id = id.ToLowerInvariant();
+                program = program.ToLowerInvariant();
+                if (program.EndsWith(".exe")) program = program.Substring(0, program.Length - 4);
+                if (program.Length < 3) return false;
+                if (id.Contains("zunemusic")) return program == "microsoft.media.player" || program == "music.ui";
+                if (program == "firefox" && Regex.IsMatch(id, "^[0-9a-f]{16}$")) return true;
+                return id.Contains(program);
+              }
+
+              /** The app's first process, the one that started its others: listening to it takes them all in. 0 when it is not there. */
+              public static int Find(string id, List<Entry> all) {
+                Dictionary<uint, Entry> own = new Dictionary<uint, Entry>();
+                foreach (Entry e in all) if (Same(id, e.file)) own[e.pid] = e;
+                // The longest name that fits is the closest; of several copies, the one with the most processes.
+                Dictionary<uint, int> roots = new Dictionary<uint, int>();
+                foreach (Entry e in own.Values) {
+                  Entry at = e;
+                  for (int i = 0; i < 32 && at.parent != at.pid && own.ContainsKey(at.parent) && own[at.parent].file == e.file; i++) at = own[at.parent];
+                  int n;
+                  roots.TryGetValue(at.pid, out n);
+                  roots[at.pid] = n + 1 + (n == 0 ? e.file.Length * 10000 : 0);
+                }
+                uint best = 0; int most = 0;
+                foreach (KeyValuePair<uint, int> r in roots) if (r.Value > most) { most = r.Value; best = r.Key; }
+                return (int)best;
+              }
+
+              static List<Entry> Processes() {
+                List<Entry> all = new List<Entry>();
+                IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
+                if (snapshot == new IntPtr(-1)) return all;
+                Entry e = new Entry();
+                e.size = (uint)Marshal.SizeOf(typeof(Entry));
+                for (bool more = Process32FirstW(snapshot, ref e); more; more = Process32NextW(snapshot, ref e)) all.Add(e);
+                CloseHandle(snapshot);
+                return all;
+              }
+
+              /** Which process to listen to now; 0 for everything. */
+              static int Wanted() {
+                string was = app;
+                try { app = File.Exists(listenFile) ? File.ReadAllText(listenFile).Trim() : ""; } catch (Exception) { }
+                if (app != was) skipUntil = 0;
+                if (app == "") { target = 0; return 0; }
+                if (up.ElapsedMilliseconds < skipUntil) return 0;
+                if (target == 0 || !Alive(target) || app != targetApp) { target = Find(app, Processes()); targetApp = app; }
+                return target;
+              }
+              static string targetApp = "";
+
+              /** Windows' own recorder for one program and everything it started (Windows 10 2004 and later). */
+              static IAudioClient OpenApp(int pid, ref Guid iid) {
+                IntPtr what = Marshal.AllocHGlobal(12), variant = Marshal.AllocHGlobal(24);
+                try {
+                  Marshal.WriteInt32(what, 0, 1);         // record a program
+                  Marshal.WriteInt32(what, 4, pid);
+                  Marshal.WriteInt32(what, 8, 0);         // and the ones it started
+                  for (int i = 0; i < 24; i++) Marshal.WriteByte(variant, i, 0);
+                  Marshal.WriteInt16(variant, 0, 65);     // a block of bytes
+                  Marshal.WriteInt32(variant, 8, 12);
+                  Marshal.WriteIntPtr(variant, 8 + IntPtr.Size, what);
+                  GoopActivated handler = new GoopActivated();
+                  IActivateAudioInterfaceAsyncOperation operation;
+                  Check(ActivateAudioInterfaceAsync(@"VAD\\Process_Loopback", ref iid, variant, handler, out operation));
+                  if (!handler.Done.WaitOne(3000)) throw new TimeoutException();
+                  int result; object o;
+                  Check(operation.GetActivateResult(out result, out o));
+                  Check(result);
+                  Release(operation);
+                  return (IAudioClient)o;
+                } finally { Marshal.FreeHGlobal(what); Marshal.FreeHGlobal(variant); }
+              }
+
+              static void Say(string line) { Console.Out.WriteLine(line); Console.Out.Flush(); }
+
+              public static void Run(int parent, string file) {
+                listenFile = file ?? "";
+                // PowerShell's own thread is a kind that Windows' audio callbacks would have to wait for.
+                Thread t = new Thread(delegate() { Loop(parent); });
+                t.SetApartmentState(ApartmentState.MTA);
+                t.Start();
+                t.Join();
+              }
+
+              static void Loop(int parent) {
                 timeBeginPeriod(1);
                 // A busy game would otherwise leave this too little time to keep up.
                 try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.AboveNormal; } catch (Exception) { }
                 while (true) {
-                  // It comes back when the default output changed, and throws when the output went away.
-                  try { Capture(parent); }
+                  // It comes back when there is something else to listen to, and throws when the output went away.
+                  int pid = Wanted();
+                  try { Capture(parent, pid); }
                   catch (Exception e) {
-                    Console.Out.WriteLine("E " + e.GetType().Name + " 0x" + Marshal.GetHRForException(e).ToString("X8"));
-                    Console.Out.Flush();
-                    Thread.Sleep(1000);
+                    Say("E " + (pid != 0 ? "music app: " : "") + e.GetType().Name + " 0x" + Marshal.GetHRForException(e).ToString("X8"));
+                    // Listening to the app alone did not work: everything will do for now.
+                    if (pid != 0) skipUntil = up.ElapsedMilliseconds + 60000;
+                    else Thread.Sleep(1000);
                   }
                   if (!Alive(parent)) return;
                 }
@@ -209,32 +364,59 @@ final class AudioSpectrum {
               /** Sound can hold values that are not numbers; one would spoil every reading after it. */
               static float Sane(float v) { return v > -8 && v < 8 ? v : 0; }
 
+              static string said = "";
+              static readonly AutoResetEvent signal = new AutoResetEvent(false);
+
               static void Release(object o) { if (o != null) Marshal.ReleaseComObject(o); }
 
-              static void Capture(int parent) {
+              static void Capture(int parent, int pid) {
                 IMMDeviceEnumerator en = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
                 IMMDevice dev = null;
                 object o = null, co = null;
                 try {
-                Check(en.GetDefaultAudioEndpoint(0, 1, out dev));
-                string id = Id(dev);
                 Guid iidClient = new Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
-                Check(dev.Activate(ref iidClient, 23, IntPtr.Zero, out o));
-                IAudioClient client = (IAudioClient)o;
-                IntPtr fmt;
-                Check(client.GetMixFormat(out fmt));
-                int tag = Marshal.ReadInt16(fmt, 0) & 0xFFFF;
-                int channels = Marshal.ReadInt16(fmt, 2);
-                int rate = Marshal.ReadInt32(fmt, 4);
-                int bits = Marshal.ReadInt16(fmt, 14);
-                bool isFloat = bits == 32 && (tag == 3 || tag == 0xFFFE);
-                int made = client.Initialize(0, 0x00020000, 10000000, 0, fmt, IntPtr.Zero);
-                Marshal.FreeCoTaskMem(fmt);
-                Check(made);
+                string id = "";
+                IAudioClient client;
+                int channels = 2, rate = 48000, bits = 32;
+                bool isFloat = true;
+                if (pid != 0) {
+                  o = client = OpenApp(pid, ref iidClient);
+                  // This recorder has no format of its own: it converts to the one asked for.
+                  IntPtr fmt = Marshal.AllocHGlobal(18);
+                  Marshal.WriteInt16(fmt, 0, 3);
+                  Marshal.WriteInt16(fmt, 2, 2);
+                  Marshal.WriteInt32(fmt, 4, rate);
+                  Marshal.WriteInt32(fmt, 8, rate * 8);
+                  Marshal.WriteInt16(fmt, 12, 8);
+                  Marshal.WriteInt16(fmt, 14, 32);
+                  Marshal.WriteInt16(fmt, 16, 0);
+                  int made = client.Initialize(0, unchecked((int)0x88060000), 2000000, 0, fmt, IntPtr.Zero);
+                  Marshal.FreeHGlobal(fmt);
+                  Check(made);
+                  // It only starts with an event to signal, though the loop below looks for itself.
+                  Check(client.SetEventHandle(signal.SafeWaitHandle.DangerousGetHandle()));
+                } else {
+                  Check(en.GetDefaultAudioEndpoint(0, 1, out dev));
+                  id = Id(dev);
+                  Check(dev.Activate(ref iidClient, 23, IntPtr.Zero, out o));
+                  client = (IAudioClient)o;
+                  IntPtr fmt;
+                  Check(client.GetMixFormat(out fmt));
+                  int tag = Marshal.ReadInt16(fmt, 0) & 0xFFFF;
+                  channels = Marshal.ReadInt16(fmt, 2);
+                  rate = Marshal.ReadInt32(fmt, 4);
+                  bits = Marshal.ReadInt16(fmt, 14);
+                  isFloat = bits == 32 && (tag == 3 || tag == 0xFFFE);
+                  int made = client.Initialize(0, 0x00020000, 10000000, 0, fmt, IntPtr.Zero);
+                  Marshal.FreeCoTaskMem(fmt);
+                  Check(made);
+                }
                 Guid iidCapture = new Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317");
                 Check(client.GetService(ref iidCapture, out co));
                 IAudioCaptureClient capture = (IAudioCaptureClient)co;
                 Check(client.Start());
+                string now0 = pid != 0 ? "listening to " + app : "listening to everything";
+                if (now0 != said) Say("I " + (said = now0));
 
                 float[] left = new float[N], right = new float[N];
                 int write = 0;
@@ -243,7 +425,7 @@ final class AudioSpectrum {
                 short[] shorts = new short[0];
                 Stopwatch clock = Stopwatch.StartNew();
                 long lastOut = 0, lastCheck = 0, lastData = 0;
-                StringBuilder sb = new StringBuilder();
+                bool heard = false;
                 try {
                   while (true) {
                     uint packet;
@@ -272,6 +454,7 @@ final class AudioSpectrum {
                             else r += s;
                           }
                         }
+                        if (l > 0.0001f || l < -0.0001f) heard = true;
                         left[write] = Sane(l); right[write] = Sane(r);
                         write = (write + 1) % N;
                       }
@@ -288,9 +471,16 @@ final class AudioSpectrum {
                       Console.Out.WriteLine(analyser.Analyse(left, right, write, Math.Min(dt, 0.2)));
                       Console.Out.Flush();
                     }
-                    if (now - lastCheck > 1000) {
+                    if (now - lastCheck > 500) {
                       lastCheck = now;
                       if (!Alive(parent)) Environment.Exit(0);
+                      if (Wanted() != pid) return;
+                      if (pid != 0) {
+                        if (heard) proven = pid;
+                        // Never a sound from it: the wrong program, or it plays on another device. Everything will do for now.
+                        else if (pid != proven && now > 5000) { skipUntil = up.ElapsedMilliseconds + 30000; return; }
+                        continue;
+                      }
                       // Switched to headphones, say: the old output stays open but falls silent, without any error.
                       string current = DefaultId(en);
                       if (current != "" && current != id) return;
@@ -432,6 +622,6 @@ final class AudioSpectrum {
               }
             }
             '@
-            [GoopAudio]::Run([int]$env:GOOP_PARENT)
+            [GoopAudio]::Run([int]$env:GOOP_PARENT, $env:GOOP_LISTEN)
             """;
 }

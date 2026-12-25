@@ -218,6 +218,7 @@ public final class MediaPlayer {
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
             MediaSource.keep(enabled);
             AudioSpectrum.keep(enabled && Visualizer.wanted());
+            AudioSpectrum.listenTo(Visualizer.source());
             Songs.tick(MediaSource.now());
             SongPopup.tick(MediaSource.now());
             Quiet.tick(mc);

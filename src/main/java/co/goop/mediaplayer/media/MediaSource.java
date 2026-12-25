@@ -198,6 +198,8 @@ final class MediaSource {
                 new Caps(num(o, "seek") == 1, num(o, "next") == 1, num(o, "prev") == 1,
                         (int) num(o, "shuffle"), (int) num(o, "repeat"), (int) num(o, "vol")), List.copyOf(apps));
         Now was = now;
+        // Neither playing nor paused: "changing", for a moment between songs. The last reading stands until it settles.
+        if (!n.active() && was != null && was.active() && t - was.readAt() < 2000) return;
         boolean newTrack = was == null || !was.key().equals(n.key());
         // Re-anchor only when Windows actually reported a new position (or anything else
         // changed state); otherwise the carried-forward clock would jump back every read.

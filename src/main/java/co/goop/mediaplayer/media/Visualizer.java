@@ -45,11 +45,12 @@ public final class Visualizer {
     static int custom = 0xFF7CF0B0;
     static double count = 32, height = 22, edgeHeight = 40, width = 170, gap = 1, opacity = 85, circle = 56,
             sensitivity = 150, threshold = 0, smoothing = 40;
-    static boolean peaks = true, glow = true, onlyMusic = true, backing = true;
+    static boolean peaks = true, glow = true, onlyMusic = true, onlyApp = true, backing = true;
 
     // Smoothed levels, falling peaks and each band's recent average.
     private static final float[] level = new float[AudioSpectrum.BANDS], average = new float[AudioSpectrum.BANDS], peak = new float[AudioSpectrum.BANDS];
-    private static long lastFrame;
+    private static long lastFrame, playedAt;
+    private static String lastApp = "";
     /** The loudness lately: it falls slowly enough that the gaps between beats do not count as quiet. */
     private static float loud = AudioSpectrum.QUIET;
     private static final Anim pop = new Anim();
@@ -95,7 +96,10 @@ public final class Visualizer {
                 new Setting.Toggle("Floating backing", "A dark card behind the floating bars.", () -> backing, v -> backing = v),
                 new Setting.Toggle("Only while music plays",
                         "Hide the bars unless the player shows something playing. Off: they react to any sound, game sounds included.",
-                        () -> onlyMusic, v -> onlyMusic = v));
+                        () -> onlyMusic, v -> onlyMusic = v),
+                new Setting.Toggle("Ignore game sounds",
+                        "With Only while music plays: listen to the music app alone, so loud game sounds and calls don't flatten the bars. Needs Windows 10 version 2004 or later.",
+                        () -> onlyApp, v -> onlyApp = v));
     }
 
     static void init() {
@@ -129,11 +133,22 @@ public final class Visualizer {
         boolean want = on && MediaPlayer.enabled();
         if (want && onlyMusic) {
             MediaSource.Now n = MediaSource.now();
-            want = n != null && n.playing();
+            long t = System.currentTimeMillis();
+            if (n != null && n.playing()) playedAt = t;
+            // Apps say they stopped for a moment between two songs; that is not worth folding away for.
+            want = n != null && t - playedAt < 1200;
         }
         float m = Theme.motionScale();
         if (m <= 0) { pop.set(want ? 1f : 0f); return want ? 1f : 0f; }
         return Anim.outCubic(Math.max(0f, Math.min(1f, pop.to(want ? 1f : 0f, Theme.EASE_FAST * .6f))));
+    }
+
+    /** The app the bars listen to, or nothing for every sound there is. */
+    static String source() {
+        MediaSource.Now n = MediaSource.now();
+        if (!onlyMusic || !onlyApp) lastApp = "";
+        else if (n != null) lastApp = n.app();
+        return lastApp;
     }
 
     /** Keeps the audio helper running while the bars could be wanted. */
