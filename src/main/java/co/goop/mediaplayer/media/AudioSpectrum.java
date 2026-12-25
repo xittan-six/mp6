@@ -32,10 +32,11 @@ final class AudioSpectrum {
     private static volatile long at;
     private static volatile float loudness = QUIET;
     private static Process process;
-    private static long nextStart, startedAt;
+    private static long nextStart, startedAt, wait = 1_000;
     /** When the helper last said anything: it always does, even with nothing playing, so silence means it is stuck. */
     private static volatile long heardAt;
-    private static volatile String trouble = "";
+    private static volatile String trouble = "", lastEnd = "";
+    private static final Path ERRORS = DIR.resolve("spectrum-errors.txt");
     private static final Path LISTEN = DIR.resolve("listen-" + ProcessHandle.current().pid() + ".txt");
     /** The app the helper was last told to listen to; null when it has not been told yet. */
     private static String listening;
@@ -73,7 +74,9 @@ final class AudioSpectrum {
             stop();
         }
         if (t < nextStart) return;
-        nextStart = t + 15_000;     // a helper that keeps ending is not started every tick
+        // One that ends early is started again soon, but one that keeps ending less and less often.
+        wait = t - startedAt > 60_000 ? 1_000 : Math.min(15_000, wait * 2);
+        nextStart = t + wait;
         startedAt = t;
         start();
     }
@@ -96,7 +99,7 @@ final class AudioSpectrum {
             listening = null;
             pb.environment().put("GOOP_LISTEN", LISTEN.toString());
             pb.environment().put("GOOP_PARENT", String.valueOf(ProcessHandle.current().pid()));
-            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+            pb.redirectError(ERRORS.toFile());
             Process p = pb.start();
             process = p;
             Thread reader = new Thread(() -> read(p), "Media Player spectrum");
@@ -133,6 +136,20 @@ final class AudioSpectrum {
         } catch (Exception ignored) {
             // The helper ended; keep() starts another.
         }
+        if (process == p) ended(p);
+    }
+
+    /** It should run as long as the game does. Whatever ended it is worth a line in the log, once for each reason. */
+    private static void ended(Process p) {
+        String why = "";
+        try {
+            why = "exit code " + p.waitFor();
+            String said = Files.readString(ERRORS, StandardCharsets.ISO_8859_1).strip().replaceAll("\\s+", " ");
+            if (!said.isEmpty()) why += ", " + said.substring(0, Math.min(300, said.length()));
+        } catch (Exception ignored) {
+            // Then the code is all there is.
+        }
+        if (!why.equals(lastEnd)) System.err.println("[MP6] visualiser helper ended early, starting it again: " + (lastEnd = why));
     }
 
     /**
@@ -217,8 +234,15 @@ final class AudioSpectrum {
 
               static void Check(int hr) { if (hr < 0) throw new COMException("audio", hr); }
 
+              /**
+               * Whether a process is still there, going by Windows' list alone. Asking the process itself
+               * (HasExited) needs a permission that some games refuse, and a refusal is not an ending:
+               * taking it for one made this quit half a second after every start.
+               */
               static bool Alive(int pid) {
-                try { return !Process.GetProcessById(pid).HasExited; } catch { return false; }
+                try { using (Process.GetProcessById(pid)) return true; }
+                catch (ArgumentException) { return false; }
+                catch (Exception) { return true; }
               }
 
               // -- the music app -----------------------------------------------------------
@@ -338,6 +362,7 @@ final class AudioSpectrum {
                   // It comes back when there is something else to listen to, and throws when the output went away.
                   int pid = Wanted();
                   try { Capture(parent, pid); }
+                  catch (IOException) { Environment.Exit(0); }     // the game is gone: nobody is reading this
                   catch (Exception e) {
                     Say("E " + (pid != 0 ? "music app: " : "") + e.GetType().Name + " 0x" + Marshal.GetHRForException(e).ToString("X8"));
                     // Listening to the app alone did not work: everything will do for now.
@@ -473,7 +498,7 @@ final class AudioSpectrum {
                     }
                     if (now - lastCheck > 500) {
                       lastCheck = now;
-                      if (!Alive(parent)) Environment.Exit(0);
+                      if (!Alive(parent)) { Say("E the game has closed"); Environment.Exit(0); }
                       if (Wanted() != pid) return;
                       if (pid != 0) {
                         if (heard) proven = pid;
