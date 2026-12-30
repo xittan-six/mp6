@@ -183,10 +183,11 @@ public final class Visualizer {
         return on && POP.equals(placement) ? (int) height + 8 : 0;
     }
 
-    static void drawPop(GuiGraphicsExtractor g, int x, int cardBottom, int w, boolean sample) {
+    /** inCard: how far the bars have moved up into the card in place of lyrics, 0 to 1. */
+    static void drawPop(GuiGraphicsExtractor g, int x, int cardBottom, int w, float inCard, boolean sample) {
         int ph = popHeight();
         if (ph == 0) return;
-        float p = sample ? 1f : shown();
+        float p = sample ? 1f : shown() * (1f - inCard);
         if (p <= .01f) return;
         int sx = x + 8, sw = w - 16;
         // Tucked behind the card's bottom edge at 0, hanging just below it at 1.
@@ -194,6 +195,15 @@ public final class Visualizer {
         Draw.roundedRect(g, sx, top, sw, ph, Theme.RADIUS_SM, Draw.alpha(Theme.bg(), .74f));
         Draw.roundedRing(g, sx, top, sw, ph, Theme.RADIUS_SM, Draw.alpha(Theme.line(), .45f));
         bars(g, sx + 4, top + 4, sw - 8, ph - 8, 0, levels(sample), p);
+    }
+
+    /** On the card itself, filling the room lyrics would have had. */
+    static void drawInCard(GuiGraphicsExtractor g, int x, int y, int w, int h, float p) {
+        if (p <= .01f) return;
+        // The glow reaches past the bars: kept off the title above.
+        g.enableScissor(x - 8, y - 3, x + w + 8, y + h + 5);
+        bars(g, x, y, w, h, 0, levels(false), p);
+        g.disableScissor();
     }
 
     // ── levels ───────────────────────────────────────────────────────────────

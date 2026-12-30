@@ -46,6 +46,9 @@ public final class MediaPlayer {
 
     private static boolean enabled = true;
     private static boolean lyricsOn = true;
+    /** The visualiser takes the lyrics' place for a song that has none. */
+    private static boolean fillIn = true;
+    private static final Anim inCard = new Anim();
     private static boolean artOn = true;
     private static boolean hidePaused;
     private static String lyricLines = "5";
@@ -118,7 +121,9 @@ public final class MediaPlayer {
                         "Lyrics in time with the song, from the free LRCLIB library. Sends the song's name, artist, album and length there.",
                         () -> lyricsOn, v -> lyricsOn = v),
                 new Setting.Choice("Lyric lines", "How many lines of lyrics to show at once. The slim bar always shows one.",
-                        List.of("1", "3", "5", "7"), () -> lyricLines, v -> lyricLines = v)),
+                        List.of("1", "3", "5", "7"), () -> lyricLines, v -> lyricLines = v),
+                new Setting.Toggle("Visualiser when no lyrics", "For a song without lyrics, the visualiser moves up to where they would be until the song ends.",
+                        () -> fillIn, v -> fillIn = v)),
                 Karaoke.settings(), List.of(
                 new Setting.Section("Lyric timing"),
                 new Setting.Toggle("Scroll to time lyrics", "With chat open, scroll over the lyrics to move them. Remembered for each song.",
@@ -312,7 +317,8 @@ public final class MediaPlayer {
             loadArt(s.now().art());
             Controls.begin();
         }
-        if (pop > 0) Visualizer.drawPop(g, x, y + h + Math.round(room * Controls.shown(sample)), w, sample);
+        float in = sample ? 0 : inCard.to(lyricsOn && fillIn && Visualizer.on && none(s.lyrics()) ? 1f : 0f, Theme.EASE_FAST);
+        if (pop > 0) Visualizer.drawPop(g, x, y + h + Math.round(room * Controls.shown(sample)), w, in, sample);
         Controls.draw(g, x, y + h, w, s.now());
         int wash = wash(s);
         drawBackground(g, x, y, w, h, sample, wash);
@@ -323,7 +329,7 @@ public final class MediaPlayer {
             default -> classic(g, font, s, x, y, wash);
         }
         if (lyricsOn) {
-            drawLyrics(g, font, x, y + top + 2, w, s);
+            drawLyrics(g, font, x, y + top + 2, w, s, in);
             if (!sample && Controls.scrollLyrics) Controls.zone("lyrics", x, y + top, w, h - top);
         }
         return size;
@@ -537,7 +543,12 @@ public final class MediaPlayer {
         }
     }
 
-    private static void drawLyrics(GuiGraphicsExtractor g, Font font, int x, int top, int w, Song s) {
+    /** Looked for, and there are none. */
+    private static boolean none(Lyrics.Result r) {
+        return r != null && (r.state() == Lyrics.State.NONE || r.state() == Lyrics.State.INSTRUMENTAL);
+    }
+
+    private static void drawLyrics(GuiGraphicsExtractor g, Font font, int x, int top, int w, Song s, float in) {
         Lyrics.Result r = s.lyrics();
         long pos = s.lyricPos();
         String key = s.key();
@@ -551,7 +562,10 @@ public final class MediaPlayer {
                 case INSTRUMENTAL -> "\u266a  Instrumental  \u266a";
                 default -> "No synced lyrics for this song";
             };
-            Draw.textCentered(g, font, Draw.fit(font, msg, avail), cx, top + 4 + mid * LH + 2, Theme.dim());
+            // Paused, the bars fold away and the words are back.
+            float bars = in * Visualizer.shown();
+            Visualizer.drawInCard(g, x + PAD * 2, top + 3, w - PAD * 4, count * LH - 2, bars);
+            if (bars < .99f) Draw.textCentered(g, font, Draw.fit(font, msg, avail), cx, top + 4 + mid * LH + 2, Draw.alpha(Theme.dim(), 1f - bars));
             return;
         }
         List<Lyrics.Line> lines = r.lines();
